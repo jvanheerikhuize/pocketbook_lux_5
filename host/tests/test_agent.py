@@ -3,9 +3,11 @@
 import os
 import shutil
 import socket
+import threading
 import time
 import unittest
 import zlib
+from unittest import mock
 
 from pbtk import PbtkError
 from pbtk.agent import AgentClient
@@ -288,6 +290,23 @@ class AgentTest(IsolatedState):
             for o in others:
                 o.close()
 
+    def test_long_hold_is_sent_once(self):
+        client = AgentClient("127.0.0.1", self.app.port, TOKEN, timeout=1)
+        try:
+            client.key("next", 1500)
+        finally:
+            client.close()
+        self.assertEqual(self.app.log.read_bytes().count(b"demo: key 0x19"), 1)
+
+    def test_tap_after_the_app_is_reopened(self):
+        self.client.ping()
+        port = self.app.port
+        self.app.stop()
+        with mock.patch("support.free_port", return_value=port):
+            self.app = DemoApp(self.tmp)
+        self.assertEqual(self.client.tap(*inside(BUTTON1, 150, 120)).get("dispatched"), "1")
+        self.assertEqual(self.client.shot().at(*inside(BUTTON1)), 0)
+
     def test_exit_closes_app(self):
         self.client.exit_app()
         self.app.proc.wait(5)
@@ -337,6 +356,71 @@ class AgentTest(IsolatedState):
             g.close()
         finally:
             activity.set_hold(False)
+
+
+class FlakyAgent:
+    """A fake agent that misbehaves on the first `bad` command it gets, then works."""
+
+    def __init__(self, bad: str, partial: bytes, stall: bool):
+        self.bad, self.partial, self.stall = bad, partial, stall
+        self.commands: list[str] = []
+        self.done = threading.Event()
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.port = self.server.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        with conn, conn.makefile("rb") as lines:
+            for raw in lines:
+                cmd = raw.decode().split()[0]
+                first = cmd == self.bad and cmd not in self.commands
+                self.commands.append(cmd)
+                if not first:
+                    conn.sendall(b"ok 0\n")
+                    continue
+                conn.sendall(self.partial)
+                if self.stall:
+                    self.done.wait(10)
+                return
+
+    def stop(self):
+        self.done.set()
+        self.server.close()
+
+
+class FlakyAgentTest(IsolatedState):
+    def run_once(self, bad, partial, stall):
+        agent = FlakyAgent(bad, partial, stall)
+        client = AgentClient("127.0.0.1", agent.port, TOKEN, timeout=0.5)
+        try:
+            client.ping()
+            with self.assertRaises(PbtkError):
+                client.request(bad)
+            self.assertEqual(agent.commands.count(bad), 1, "not resent")
+            self.assertEqual(client.request("info"), ({}, b""), "next request works")
+        finally:
+            client.close()
+            agent.stop()
+
+    def test_payload_stalls(self):
+        self.run_once("shot", b"ok 100\nhalf", stall=True)
+
+    def test_payload_cut_off(self):
+        self.run_once("shot", b"ok 100\nhalf", stall=False)
+
+    def test_no_resend_after_timeout(self):
+        self.run_once("shot", b"", stall=True)
+
+    def test_input_not_resent_after_a_dropped_connection(self):
+        self.run_once("tap", b"", stall=False)
 
 
 class BeaconTest(IsolatedState):
