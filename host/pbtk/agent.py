@@ -15,6 +15,9 @@ from .image import Gray, parse_pgm
 DEFAULT_PORT = 8628
 KEYS = ["prev", "next", "home", "back", "menu", "ok", "up", "down", "left", "right", "prev2", "next2"]
 
+# Commands that are safe to send twice: they only read, or (`put`) replace a whole file.
+RESENDABLE = {"ping", "info", "shot", "fbshot", "fbinfo", "events", "log", "ls", "get", "sum", "put"}
+
 # InkView event numbers (inkview.h), for decoding `events`.
 EVENT_NAMES = {21: "init", 22: "exit", 23: "show", 25: "keypress", 26: "keyrelease",
                29: "pointerup", 30: "pointerdown", 31: "pointermove", 34: "pointerlong"}
@@ -164,31 +167,50 @@ class AgentClient:
         out, self._buf = self._buf[:n], self._buf[n:]
         return out
 
-    def request(self, line: str, payload: bytes | None = None) -> tuple[dict, bytes]:
-        """Send one command; returns (header fields, payload)."""
+    def request(self, line: str, payload: bytes | None = None,
+                span_ms: int = 0) -> tuple[dict, bytes]:
+        """Send one command; returns (header fields, payload).
+
+        span_ms is how long the gesture itself takes; the agent replies after it.
+        """
         if "\n" in line:
             raise ValueError("command must be one line")
+        resend = line.split(" ", 1)[0] in RESENDABLE
         with self._lock:
-            for attempt in (0, 1):
-                try:
-                    if not self._sock:
-                        self._connect()
-                    self._send(line.encode() + b"\n" + (payload or b""))
-                    head = self._line()
-                    break
-                except (OSError, ConnectionError) as e:
-                    self.close()
-                    if attempt == 1:
-                        raise PbtkError(f"agent at {self.address}: {e}") from e
-            if head.startswith("err"):
-                raise PbtkError(f"agent: {head[4:]}")
-            parts = head.split()
-            if not parts or parts[0] != "ok":
+            # A command that must not run twice is sent once, so first find out
+            # (with a harmless ping) whether a reused connection is still alive.
+            if not resend and self._sock:
+                self._exchange("ping")
+            return self._exchange(line, payload, span_ms, resend)
+
+    def _exchange(self, line: str, payload: bytes | None = None, span_ms: int = 0,
+                  resend: bool = True) -> tuple[dict, bytes]:
+        for attempt in (0, 1):
+            try:
+                if not self._sock:
+                    self._connect()
+                self._sock.settimeout(self.timeout + max(span_ms, 0) / 1000)
+                self._send(line.encode() + b"\n" + (payload or b""))
+                head = self._line()
+                break
+            except OSError as e:
                 self.close()
-                raise PbtkError(f"agent: bad reply {head!r}")
-            n = int(parts[1]) if len(parts) > 1 else 0
-            fields = dict(p.split("=", 1) for p in parts[2:] if "=" in p)
+                # After a timeout the agent may still be working on the command.
+                if attempt == 1 or not resend or isinstance(e, socket.timeout):
+                    raise PbtkError(f"agent at {self.address}: {e}") from e
+        if head.startswith("err"):
+            raise PbtkError(f"agent: {head[4:]}")
+        parts = head.split()
+        if not parts or parts[0] != "ok":
+            self.close()
+            raise PbtkError(f"agent: bad reply {head!r}")
+        n = int(parts[1]) if len(parts) > 1 else 0
+        fields = dict(p.split("=", 1) for p in parts[2:] if "=" in p)
+        try:
             return fields, self._exact(n)
+        except OSError as e:
+            self.close()  # the rest of the payload would be read as the next reply
+            raise PbtkError(f"agent at {self.address}: {e}") from e
 
     # -------------------------------------------------------- commands
     def ping(self) -> None:
@@ -247,18 +269,18 @@ class AgentClient:
         return dict(l.split("=", 1) for l in body.decode().splitlines() if "=" in l)
 
     def tap(self, x: int, y: int, hold_ms: int = 60) -> dict:
-        return self.request(f"tap {int(x)} {int(y)} {int(hold_ms)}")[0]
+        return self.request(f"tap {int(x)} {int(y)} {int(hold_ms)}", span_ms=int(hold_ms))[0]
 
     def long_press(self, x: int, y: int) -> dict:
-        return self.request(f"long {int(x)} {int(y)}")[0]
+        return self.request(f"long {int(x)} {int(y)}", span_ms=900)[0]
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, ms: int = 300) -> dict:
-        return self.request(f"swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}")[0]
+        return self.request(f"swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}", span_ms=int(ms))[0]
 
     def key(self, name: str, hold_ms: int = 80) -> dict:
         if " " in name:
             raise PbtkError("bad key name")
-        return self.request(f"key {name} {int(hold_ms)}")[0]
+        return self.request(f"key {name} {int(hold_ms)}", span_ms=int(hold_ms))[0]
 
     def event(self, type_: int, p1: int = 0, p2: int = 0) -> dict:
         return self.request(f"event {int(type_)} {int(p1)} {int(p2)}")[0]
